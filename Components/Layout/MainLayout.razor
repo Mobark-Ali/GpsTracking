@@ -1,0 +1,19 @@
+@inherits LayoutComponentBase
+
+<div class="shell">
+    <header class="topbar">
+        <a class="brand" href="monitor">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-text">TRACKLINE</span>
+            <span class="brand-sub">GPS telemetry &middot; Khartoum</span>
+        </a>
+        <nav class="topnav">
+            <NavLink class="topnav-link" href="monitor">Monitor</NavLink>
+            <NavLink class="topnav-link" href="tracker">Tracker</NavLink>
+        </nav>
+    </header>
+
+    <main class="shell-main">
+        @Body
+    </main>
+</div>

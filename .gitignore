@@ -1,0 +1,6 @@
+bin/
+obj/
+tracking.db
+tracking.db-shm
+tracking.db-wal
+.vs/

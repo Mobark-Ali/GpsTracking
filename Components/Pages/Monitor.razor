@@ -1,0 +1,756 @@
+@page "/"
+@page "/monitor"
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+@inject IDbContextFactory<TrackingDbContext> DbFactory
+@inject TelemetryCalculator Calc
+@inject OsrmService Osrm
+@inject NavigationManager Nav
+@using System.Globalization
+@using GpsTracking.Data
+@using Microsoft.AspNetCore.SignalR.Client
+@using Microsoft.EntityFrameworkCore
+
+<PageTitle>Monitor - Trackline</PageTitle>
+
+<div class="console">
+    <section class="map-stage">
+        <div id="map" class="map-canvas"></div>
+        <div class="map-hud">
+            <span class="hud-chip @ModeClass">@ModeLabel</span>
+            <span class="hud-legend">
+                <i class="lg lg-raw"></i> Raw GPS
+                <i class="lg lg-snap"></i> Snapped
+            </span>
+        </div>
+    </section>
+
+    <aside class="panel">
+
+        <!-- Session picker -->
+        <div class="panel-block" style="--i:0">
+            <h2 class="panel-title">
+                <span>Session</span>
+                <span class="conn @ConnClass">@_connState</span>
+            </h2>
+
+            <div class="d-flex gap-2">
+                <select class="form-select" value="@(_selectedId?.ToString() ?? "")" @onchange="OnSessionChanged">
+                    <option value="">@(_sessions.Count == 0 ? "No saved sessions yet" : "Select a saved session…")</option>
+                    @foreach (var s in _sessions)
+                    {
+                        <option value="@s.Id">@OptionLabel(s)</option>
+                    }
+                </select>
+                <button class="btn btn-ghost" title="Reload the list from tracking.db" @onclick="RefreshSessionsAsync">↻</button>
+            </div>
+
+            @if (_mode == Mode.Idle)
+            {
+                <p class="hint mt-3">
+                    Start a trip on <a href="tracker" target="_blank" rel="noopener">/tracker</a> to watch it live,
+                    or load a saved session to replay it.
+                </p>
+            }
+            else if (_mode == Mode.Live)
+            {
+                <div class="form-check form-switch mt-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="follow"
+                           checked="@_follow" @onchange="OnFollowChanged" />
+                    <label class="form-check-label" for="follow">Follow vehicle</label>
+                </div>
+            }
+
+            @if (!string.IsNullOrEmpty(_error))
+            {
+                <p class="alert-line is-error">@_error</p>
+            }
+        </div>
+
+        <!-- Telemetry -->
+        <div class="panel-block" style="--i:1">
+            <h2 class="panel-title"><span>Trip telemetry</span><span class="tag">@(_mode == Mode.Live ? "LIVE" : _mode == Mode.Playback ? "AT CURSOR" : "-")</span></h2>
+
+            <div class="metrics">
+                <div class="metric wide">
+                    <div class="metric-label">Total distance</div>
+                    <div class="metric-value">@_tele.TotalDistanceKm.ToString("F2")<span class="metric-unit">km</span></div>
+                </div>
+                <div class="metric accent">
+                    <div class="metric-label">Current speed</div>
+                    <div class="metric-value">@_tele.CurrentSpeedKmh.ToString("F1")<span class="metric-unit">km/h</span></div>
+                </div>
+                <div class="metric">
+                    <div class="metric-label">Average speed</div>
+                    <div class="metric-value">@_tele.AverageSpeedKmh.ToString("F1")<span class="metric-unit">km/h</span></div>
+                </div>
+                <div class="metric">
+                    <div class="metric-label">Max speed</div>
+                    <div class="metric-value">@_tele.MaxSpeedKmh.ToString("F1")<span class="metric-unit">km/h</span></div>
+                </div>
+                <div class="metric">
+                    <div class="metric-label">Elapsed</div>
+                    <div class="metric-value">@FormatSpan(ElapsedDisplay)</div>
+                </div>
+                <div class="metric">
+                    <div class="metric-label">Idle time (&lt; 2 km/h)</div>
+                    <div class="metric-value">@FormatSpan(_tele.IdleTime)</div>
+                </div>
+                <div class="metric">
+                    <div class="metric-label">Recorded points</div>
+                    <div class="metric-value">@_tele.PointCount</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Snap to road -->
+        <div class="panel-block" style="--i:2">
+            <h2 class="panel-title"><span>Snap to road</span><span class="tag">OSRM MATCH</span></h2>
+
+            <button class="btn btn-snap w-100" @onclick="SnapAsync" disabled="@(_points.Count < 2 || _snapping)">
+                @(_snapping ? "Matching…" : "Snap to Road (OSRM Match)")
+            </button>
+
+            <div class="d-flex gap-4 mt-3">
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" id="showRaw" checked="@_showRaw" @onchange="OnShowRawChanged" />
+                    <label class="form-check-label" for="showRaw">Raw GPS</label>
+                </div>
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" id="showSnapped" checked="@_showSnapped" @onchange="OnShowSnappedChanged" />
+                    <label class="form-check-label" for="showSnapped">Snapped</label>
+                </div>
+            </div>
+
+            @if (!string.IsNullOrEmpty(_snapMessage))
+            {
+                <p class="alert-line is-ok">@_snapMessage</p>
+            }
+            @if (!string.IsNullOrEmpty(_snapError))
+            {
+                <p class="alert-line is-error">@_snapError</p>
+            }
+        </div>
+
+        <!-- DVR -->
+        <div class="panel-block" style="--i:3">
+            <h2 class="panel-title"><span>DVR playback</span><span class="tag">@(_mode == Mode.Playback ? Fmt(_speedMultiplier) + "x" : "-")</span></h2>
+
+            @if (_mode == Mode.Playback && _points.Count >= 2)
+            {
+                <div class="transport">
+                    <button class="btn btn-go" @onclick="TogglePlayAsync">@(_playing ? "Pause" : "Play")</button>
+
+                    <select class="form-select" value="@_speedMultiplier.ToString(CultureInfo.InvariantCulture)" @onchange="OnSpeedChanged" aria-label="Playback speed">
+                        <option value="1">1x</option>
+                        <option value="2">2x</option>
+                        <option value="5">5x</option>
+                    </select>
+                </div>
+
+                <input type="range" class="scrub" aria-label="Timeline"
+                       min="0" max="@Fmt(DurationSeconds)" step="0.5"
+                       value="@Fmt(_elapsedSeconds)"
+                       @oninput="OnScrub" />
+
+                <div class="timeline-readout">
+                    <span><strong>@CursorTime.ToLocalTime().ToString("HH:mm:ss")</strong> local</span>
+                    <span>@FormatSpan(TimeSpan.FromSeconds(_elapsedSeconds)) / @FormatSpan(TimeSpan.FromSeconds(DurationSeconds))</span>
+                    <span>@ProgressPercent%</span>
+                </div>
+            }
+            else if (_mode == Mode.Live)
+            {
+                <p class="hint">Playback unlocks as soon as this trip ends, or load a saved session from the list above.</p>
+            }
+            else
+            {
+                <p class="hint">Load a saved session to replay it. Drag the timeline to scrub; the marker and telemetry follow the cursor.</p>
+            }
+        </div>
+    </aside>
+</div>
+
+@code {
+    private enum Mode { Idle, Live, Playback }
+
+    private const int PlayTickMs = 200;
+
+    private IJSObjectReference? _module;
+    private HubConnection? _hub;
+    private bool _disposed;
+
+    private Mode _mode = Mode.Idle;
+    private string _connState = "connecting";
+    private string? _error;
+
+    private List<SessionSummaryDto> _sessions = new();
+    private int? _selectedId;
+    private int? _liveSessionId;
+    private List<GpsPointDto> _points = new();
+    private TelemetrySnapshot _tele = TelemetrySnapshot.Empty;
+    private bool _follow = true;
+
+    // Snap to road
+    private bool _snapping;
+    private string? _snapMessage;
+    private string? _snapError;
+    private bool _showRaw = true;
+    private bool _showSnapped = true;
+
+    // DVR
+    private bool _playing;
+    private int _speedMultiplier = 1;
+    private double _elapsedSeconds;
+    private int _playIndex = -1;
+    private CancellationTokenSource? _playCts;
+
+    // ---------------------------------------------------------------------
+    // Derived values
+    // ---------------------------------------------------------------------
+
+    private string ModeLabel => _mode switch
+    {
+        Mode.Live => "Live",
+        Mode.Playback => "DVR",
+        _ => "Standby"
+    };
+
+    private string ModeClass => _mode switch
+    {
+        Mode.Live => "is-live",
+        Mode.Playback => "is-dvr",
+        _ => ""
+    };
+
+    private string ConnClass => _connState switch
+    {
+        "connected" => "is-on",
+        "connecting" or "reconnecting" => "is-wait",
+        _ => "is-off"
+    };
+
+    private double DurationSeconds =>
+        _points.Count < 2 ? 0 : (_points[^1].Timestamp - _points[0].Timestamp).TotalSeconds;
+
+    private DateTime CursorTime => _points.Count == 0 ? DateTime.UtcNow : _points[0].Timestamp.AddSeconds(_elapsedSeconds);
+
+    private TimeSpan ElapsedDisplay =>
+        _mode == Mode.Playback ? TimeSpan.FromSeconds(_elapsedSeconds) : _tele.Elapsed;
+
+    private int ProgressPercent =>
+        DurationSeconds <= 0 ? 0 : (int)Math.Round(_elapsedSeconds / DurationSeconds * 100);
+
+    // ---------------------------------------------------------------------
+    // Startup
+    // ---------------------------------------------------------------------
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+
+        try
+        {
+            _module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/trackingMap.js");
+            await _module.InvokeVoidAsync("initMap", "map", null,
+                new { center = new[] { 32.5599, 15.5007 }, zoom = 13, clickable = false });
+        }
+        catch (Exception ex)
+        {
+            _error = $"The map could not start: {ex.Message}";
+            StateHasChanged();
+            return;
+        }
+
+        await ConnectHubAsync();
+        await RefreshSessionsAsync();
+
+        // If a trip is being transmitted right now, jump straight into it.
+        var running = _sessions.FirstOrDefault(s => s.EndedAt is null);
+        if (running is not null)
+            await LoadSessionAsync(running.Id);
+
+        StateHasChanged();
+    }
+
+    private async Task ConnectHubAsync()
+    {
+        _hub = new HubConnectionBuilder()
+            .WithUrl(Nav.ToAbsoluteUri("/hubs/tracking"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        _hub.On<SessionSummaryDto>("SessionStarted", s => InvokeAsync(() => OnSessionStartedAsync(s)));
+        _hub.On<GpsPointDto>("ReceivePoint", p => InvokeAsync(() => OnPointReceivedAsync(p)));
+        _hub.On<int>("SessionEnded", id => InvokeAsync(() => OnSessionEndedAsync(id)));
+
+        _hub.Reconnecting += _ => SetConnStateAsync("reconnecting");
+        _hub.Reconnected += _ => SetConnStateAsync("connected");
+        _hub.Closed += _ => SetConnStateAsync("offline");
+
+        try
+        {
+            await _hub.StartAsync();
+            _connState = "connected";
+        }
+        catch (Exception ex)
+        {
+            _connState = "offline";
+            _error = $"Live connection failed: {ex.Message}";
+        }
+    }
+
+    private Task SetConnStateAsync(string state)
+    {
+        if (_disposed) return Task.CompletedTask;
+        return InvokeAsync(() =>
+        {
+            _connState = state;
+            StateHasChanged();
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // Database access
+    // ---------------------------------------------------------------------
+
+    private async Task RefreshSessionsAsync()
+    {
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            _sessions = await db.Sessions
+                .AsNoTracking()
+                .OrderByDescending(s => s.StartedAt)
+                .Select(s => new SessionSummaryDto(s.Id, s.Name, s.StartedAt, s.EndedAt, s.Points.Count()))
+                .ToListAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = $"Could not read tracking.db: {ex.Message}";
+        }
+    }
+
+    private async Task<List<GpsPointDto>> LoadPointsAsync(int sessionId)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        return await db.Points
+            .AsNoTracking()
+            .Where(p => p.TrackingSessionId == sessionId)
+            .OrderBy(p => p.Timestamp)
+            .ThenBy(p => p.Id)
+            .Select(p => new GpsPointDto(p.TrackingSessionId, p.Latitude, p.Longitude, p.SpeedKmh, p.Heading, p.Timestamp))
+            .ToListAsync();
+    }
+
+    // ---------------------------------------------------------------------
+    // Session selection
+    // ---------------------------------------------------------------------
+
+    private async Task OnSessionChanged(ChangeEventArgs e)
+    {
+        if (!int.TryParse(e.Value?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
+        {
+            await ClearSessionAsync();
+            return;
+        }
+
+        await LoadSessionAsync(id);
+    }
+
+    private async Task LoadSessionAsync(int id)
+    {
+        if (_module is null) return;
+
+        StopPlayback();
+        _error = null;
+
+        try
+        {
+            var points = await LoadPointsAsync(id);
+            var summary = _sessions.FirstOrDefault(s => s.Id == id);
+
+            _points = points;
+            _selectedId = id;
+            ResetSnapState();
+
+            // A session still open in the database counts as live only if it is actually receiving fixes.
+            var recentlyActive = points.Count > 0 &&
+                                 DateTime.UtcNow - points[^1].Timestamp < TimeSpan.FromSeconds(10);
+            var isLive = summary?.EndedAt is null && (recentlyActive || points.Count == 0);
+
+            await _module.InvokeVoidAsync("clearTrack");
+            var coords = points.Select(p => new[] { p.Longitude, p.Latitude }).ToList();
+
+            if (isLive)
+            {
+                _mode = Mode.Live;
+                _liveSessionId = id;
+                await _module.InvokeVoidAsync("loadTrack", coords, false);
+                await _module.InvokeVoidAsync("setFollow", _follow);
+                _tele = Calc.Compute(_points);
+
+                if (points.Count > 0)
+                {
+                    var last = points[^1];
+                    await _module.InvokeVoidAsync("moveMarker", last.Longitude, last.Latitude, last.Heading, last.SpeedKmh, 0);
+                }
+            }
+            else
+            {
+                _mode = Mode.Playback;
+                if (_liveSessionId == id) _liveSessionId = null;
+                await _module.InvokeVoidAsync("setFollow", false);
+                await _module.InvokeVoidAsync("loadTrack", coords, true);
+                await _module.InvokeVoidAsync("fitBounds", coords, 70);
+
+                // Start with the whole trip on screen so it can be compared with the snapped line.
+                _elapsedSeconds = DurationSeconds;
+                _playIndex = -1;
+                await ApplyElapsedAsync(animate: false);
+            }
+
+            await ApplyLayerVisibilityAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = $"Could not load session #{id}: {ex.Message}";
+        }
+    }
+
+    private async Task ClearSessionAsync()
+    {
+        StopPlayback();
+        _selectedId = null;
+        _liveSessionId = null;
+        _points = new List<GpsPointDto>();
+        _tele = TelemetrySnapshot.Empty;
+        _mode = Mode.Idle;
+        ResetSnapState();
+
+        if (_module is not null)
+            await _module.InvokeVoidAsync("clearTrack");
+    }
+
+    private void ResetSnapState()
+    {
+        _snapMessage = null;
+        _snapError = null;
+        _showRaw = true;
+        _showSnapped = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Live events from the hub
+    // ---------------------------------------------------------------------
+
+    private async Task OnSessionStartedAsync(SessionSummaryDto session)
+    {
+        if (_disposed || _module is null) return;
+
+        StopPlayback();
+        _liveSessionId = session.Id;
+        _selectedId = session.Id;
+        _mode = Mode.Live;
+        _points = new List<GpsPointDto>();
+        _tele = TelemetrySnapshot.Empty;
+        _error = null;
+        ResetSnapState();
+
+        await _module.InvokeVoidAsync("clearTrack");
+        await _module.InvokeVoidAsync("setFollow", _follow);
+        await RefreshSessionsAsync();
+        StateHasChanged();
+    }
+
+    private async Task OnPointReceivedAsync(GpsPointDto point)
+    {
+        if (_disposed || _module is null) return;
+        if (_mode != Mode.Live || point.SessionId != _liveSessionId) return;
+
+        _points.Add(point);
+        _tele = Calc.Compute(_points);
+
+        await _module.InvokeVoidAsync("appendPoint", point.Longitude, point.Latitude);
+        await _module.InvokeVoidAsync("moveMarker", point.Longitude, point.Latitude, point.Heading, point.SpeedKmh, 950);
+        StateHasChanged();
+    }
+
+    private async Task OnSessionEndedAsync(int sessionId)
+    {
+        if (_disposed || _module is null) return;
+
+        await RefreshSessionsAsync();
+
+        if (_mode == Mode.Live && sessionId == _liveSessionId)
+        {
+            // Trip finished: reload it from the database as a complete, replayable session.
+            await LoadSessionAsync(sessionId);
+        }
+
+        StateHasChanged();
+    }
+
+    // ---------------------------------------------------------------------
+    // Snap to road
+    // ---------------------------------------------------------------------
+
+    private async Task SnapAsync()
+    {
+        if (_module is null || _points.Count < 2 || _snapping) return;
+
+        _snapping = true;
+        _snapMessage = null;
+        _snapError = null;
+        StateHasChanged();
+
+        try
+        {
+            var snapshot = _points.ToList();
+            var url = OsrmService.BuildMatchUrl(snapshot, out var sampled);
+            var body = await _module.InvokeAsync<string>("fetchText", url);
+            var result = OsrmService.ParseMatch(body, sampled);
+            var rawKm = Calc.Compute(snapshot).TotalDistanceKm;
+
+            await _module.InvokeVoidAsync("setSnapped", result.Segments);
+
+            _showSnapped = true;
+            await ApplyLayerVisibilityAsync();
+
+            _snapMessage =
+                $"Snapped {(result.DistanceMeters / 1000).ToString("F2")} km vs raw {rawKm.ToString("F2")} km " +
+                $"· confidence {(result.Confidence * 100).ToString("F0")}% · {result.SampledPoints} points sent";
+        }
+        catch (OsrmException ex)
+        {
+            _snapError = ex.Message;
+        }
+        catch (JSException)
+        {
+            _snapError = "The browser could not reach the OSRM server. Check your internet connection.";
+        }
+        catch (Exception ex)
+        {
+            _snapError = $"Snap to road failed: {ex.Message}";
+        }
+        finally
+        {
+            _snapping = false;
+        }
+    }
+
+    private async Task OnShowRawChanged(ChangeEventArgs e)
+    {
+        _showRaw = e.Value is true;
+        await ApplyLayerVisibilityAsync();
+    }
+
+    private async Task OnShowSnappedChanged(ChangeEventArgs e)
+    {
+        _showSnapped = e.Value is true;
+        await ApplyLayerVisibilityAsync();
+    }
+
+    private async Task ApplyLayerVisibilityAsync()
+    {
+        if (_module is null) return;
+        await _module.InvokeVoidAsync("setLayerVisibility", "raw", _showRaw);
+        await _module.InvokeVoidAsync("setLayerVisibility", "snapped", _showSnapped);
+    }
+
+    private async Task OnFollowChanged(ChangeEventArgs e)
+    {
+        _follow = e.Value is true;
+        if (_module is not null)
+            await _module.InvokeVoidAsync("setFollow", _follow);
+    }
+
+    // ---------------------------------------------------------------------
+    // DVR playback
+    // ---------------------------------------------------------------------
+
+    private async Task TogglePlayAsync()
+    {
+        if (_mode != Mode.Playback || _points.Count < 2) return;
+
+        if (_playing)
+        {
+            StopPlayback();
+            return;
+        }
+
+        // Pressing play at the end restarts from the beginning.
+        if (_elapsedSeconds >= DurationSeconds - 0.001)
+        {
+            _elapsedSeconds = 0;
+            _playIndex = -1;
+            await ApplyElapsedAsync(animate: false);
+        }
+
+        _playing = true;
+        _playCts = new CancellationTokenSource();
+        _ = PlayLoopAsync(_playCts.Token);
+    }
+
+    private void StopPlayback()
+    {
+        _playing = false;
+        _playCts?.Cancel();
+        _playCts = null;
+    }
+
+    private async Task PlayLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(PlayTickMs));
+
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                var finished = false;
+
+                await InvokeAsync(async () =>
+                {
+                    if (!_playing || _disposed) return;
+
+                    _elapsedSeconds = Math.Min(DurationSeconds, _elapsedSeconds + PlayTickMs / 1000.0 * _speedMultiplier);
+                    await ApplyElapsedAsync(animate: true);
+
+                    if (_elapsedSeconds >= DurationSeconds)
+                    {
+                        _playing = false;
+                        finished = true;
+                    }
+
+                    StateHasChanged();
+                });
+
+                if (finished) break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Paused or disposed.
+        }
+        catch (Exception ex)
+        {
+            await InvokeAsync(() =>
+            {
+                _playing = false;
+                _error = $"Playback stopped: {ex.Message}";
+                StateHasChanged();
+            });
+        }
+    }
+
+    private async Task OnScrub(ChangeEventArgs e)
+    {
+        if (_mode != Mode.Playback) return;
+
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+        {
+            _elapsedSeconds = Math.Clamp(seconds, 0, DurationSeconds);
+            await ApplyElapsedAsync(animate: false);
+        }
+    }
+
+    private void OnSpeedChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) && m > 0)
+            _speedMultiplier = m;
+    }
+
+    /// <summary>
+    /// Moves the DVR cursor to _elapsedSeconds: draws the raw line up to that point, glides the marker to the
+    /// interpolated position between the two surrounding fixes, and recomputes telemetry up to the cursor.
+    /// </summary>
+    private async Task ApplyElapsedAsync(bool animate)
+    {
+        if (_module is null || _points.Count == 0) return;
+
+        var target = _points[0].Timestamp.AddSeconds(_elapsedSeconds);
+        var index = FindIndexAtOrBefore(target);
+        var a = _points[index];
+
+        var lng = a.Longitude;
+        var lat = a.Latitude;
+
+        if (index < _points.Count - 1)
+        {
+            var b = _points[index + 1];
+            var span = (b.Timestamp - a.Timestamp).TotalMilliseconds;
+            var f = span > 0 ? Math.Clamp((target - a.Timestamp).TotalMilliseconds / span, 0, 1) : 0;
+            lng = a.Longitude + (b.Longitude - a.Longitude) * f;
+            lat = a.Latitude + (b.Latitude - a.Latitude) * f;
+        }
+
+        if (index != _playIndex)
+        {
+            _playIndex = index;
+            _tele = Calc.Compute(_points, index + 1);
+            await _module.InvokeVoidAsync("setProgress", index);
+        }
+
+        await _module.InvokeVoidAsync("moveMarker", lng, lat, a.Heading, a.SpeedKmh, animate ? PlayTickMs : 0);
+    }
+
+    private int FindIndexAtOrBefore(DateTime time)
+    {
+        var lo = 0;
+        var hi = _points.Count - 1;
+
+        while (lo < hi)
+        {
+            var mid = (lo + hi + 1) / 2;
+            if (_points[mid].Timestamp <= time) lo = mid;
+            else hi = mid - 1;
+        }
+
+        return lo;
+    }
+
+    // ---------------------------------------------------------------------
+    // Formatting
+    // ---------------------------------------------------------------------
+
+    private static string OptionLabel(SessionSummaryDto s) =>
+        $"#{s.Id} · {s.StartedAt.ToLocalTime():MMM d HH:mm} · {s.PointCount} pts" + (s.EndedAt is null ? " · open" : "");
+
+    private static string Fmt(double value) => value.ToString("0.0", CultureInfo.InvariantCulture);
+
+    private static string Fmt(int value) => value.ToString(CultureInfo.InvariantCulture);
+
+    private static string FormatSpan(TimeSpan span) =>
+        $"{(int)span.TotalHours:00}:{span.Minutes:00}:{span.Seconds:00}";
+
+    // ---------------------------------------------------------------------
+    // Cleanup
+    // ---------------------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        StopPlayback();
+
+        if (_hub is not null)
+        {
+            try { await _hub.DisposeAsync(); } catch { }
+        }
+
+        if (_module is not null)
+        {
+            try
+            {
+                await _module.InvokeVoidAsync("destroy");
+                await _module.DisposeAsync();
+            }
+            catch (JSDisconnectedException)
+            {
+                // Browser tab already closed.
+            }
+            catch (JSException)
+            {
+            }
+        }
+    }
+}
