@@ -46,6 +46,7 @@ dotnet add package Microsoft.AspNetCore.SignalR.Client
 | `wwwroot/js/trackingMap.js` | MapLibre interop module |
 | `Components/Pages/Tracker.razor` | Simulator / device GPS source |
 | `Components/Pages/Monitor.razor` | Live map, telemetry, snap-to-road, DVR |
+|---|---|
 
 ## Notes
 
