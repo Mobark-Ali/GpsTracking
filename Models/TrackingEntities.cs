@@ -64,9 +64,16 @@ public record RouteResult(
     double DistanceMeters,
     double DurationSeconds);
 
-/// <summary>A map-matched (snapped) track. Each segment is a list of [longitude, latitude] pairs.</summary>
+/// <summary>
+/// A map-matched (snapped) track. Each segment is a list of [longitude, latitude] pairs.
+/// Chunks that OSRM could not match are drawn from their raw filtered points and counted in FallbackChunks.
+/// </summary>
 public record MatchResult(
     IReadOnlyList<IReadOnlyList<double[]>> Segments,
     double DistanceMeters,
     double Confidence,
-    int SampledPoints);
+    int InputPoints,
+    int FilteredPoints,
+    int Chunks,
+    int FallbackChunks,
+    string? FallbackReason);

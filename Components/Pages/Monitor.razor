@@ -507,9 +507,13 @@
         try
         {
             var snapshot = _points.ToList();
-            var url = OsrmService.BuildMatchUrl(snapshot, out var sampled);
-            var body = await _module.InvokeAsync<string>("fetchText", url);
-            var result = OsrmService.ParseMatch(body, sampled);
+            var module = _module;
+
+            // OSRM requests go through the browser (see fetchText in trackingMap.js). The full 1-second trace is
+            // passed in; OsrmService filters, chunks and stitches it, and the SQLite data is not touched.
+            var result = await Osrm.MatchAsync(
+                snapshot,
+                async (url, _) => await module.InvokeAsync<string>("fetchText", url));
             var rawKm = Calc.Compute(snapshot).TotalDistanceKm;
 
             await _module.InvokeVoidAsync("setSnapped", result.Segments);
@@ -517,9 +521,25 @@
             _showSnapped = true;
             await ApplyLayerVisibilityAsync();
 
-            _snapMessage =
+            var summary =
                 $"Snapped {(result.DistanceMeters / 1000).ToString("F2")} km vs raw {rawKm.ToString("F2")} km " +
-                $"· confidence {(result.Confidence * 100).ToString("F0")}% · {result.SampledPoints} points sent";
+                $"· confidence {(result.Confidence * 100).ToString("F0")}% " +
+                $"· {result.FilteredPoints} of {result.InputPoints} points used in {result.Chunks} chunk(s)";
+
+            if (result.FallbackChunks == result.Chunks)
+            {
+                _snapError = $"OSRM could not match any part of this trace ({result.FallbackReason}). " +
+                             "The line drawn is the filtered raw GPS, not road geometry.";
+            }
+            else if (result.FallbackChunks > 0)
+            {
+                _snapMessage = summary +
+                    $" · {result.FallbackChunks} chunk(s) fell back to raw GPS ({result.FallbackReason})";
+            }
+            else
+            {
+                _snapMessage = summary;
+            }
         }
         catch (OsrmException ex)
         {

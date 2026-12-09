@@ -143,6 +143,15 @@ function createPin(kind, letter) {
     return new maplibregl.Marker({ element: el, anchor: 'bottom' });
 }
 
+/**
+ * The arrow shows the vehicle's compass heading. The marker is a screen-space element, so when the user rotates
+ * the map the arrow must turn by (heading - map bearing) to keep pointing the real-world direction of travel.
+ */
+function applyArrowRotation() {
+    if (!vehicle || !map) return;
+    vehicle.arrow.style.transform = `rotate(${vehicle.heading - map.getBearing()}deg)`;
+}
+
 function setVehiclePosition(lng, lat) {
     vehicle.lng = lng;
     vehicle.lat = lat;
@@ -185,6 +194,12 @@ export function initMap(elementId, dotNetRef, options) {
                     dotNet.invokeMethodAsync('OnMapClicked', e.lngLat.lat, e.lngLat.lng).catch(() => { });
                 });
             }
+
+            // Keep the arrow pointing the real direction of travel while the user rotates the map.
+            // The CSS transition is switched off during the gesture so the arrow does not lag behind the map.
+            map.on('rotatestart', () => { if (vehicle) vehicle.arrow.style.transition = 'none'; });
+            map.on('rotate', applyArrowRotation);
+            map.on('rotateend', () => { if (vehicle) vehicle.arrow.style.transition = ''; });
 
             map.resize();
             resolve(true);
@@ -335,7 +350,7 @@ export function moveMarker(lng, lat, heading, speedKmh, durationMs) {
     const current = ((vehicle.heading % 360) + 360) % 360;
     const delta = ((target - current + 540) % 360) - 180;
     vehicle.heading += delta;
-    vehicle.arrow.style.transform = `rotate(${vehicle.heading}deg)`;
+    applyArrowRotation();
 
     const speed = Number.isFinite(speedKmh) ? speedKmh : 0;
     vehicle.label.textContent = `${Math.round(speed)} km/h`;
